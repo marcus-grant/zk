@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	strutil "github.com/zk-org/zk/internal/util/strings"
 	"github.com/zk-org/zk/internal/util/test/assert"
 )
 
@@ -148,4 +149,129 @@ func TestInvestigationKnownBugFrontmatterKeyCollision(t *testing.T) {
 
 	// Both outcomes occur.
 	assert.Equal(t, results, map[string]bool{"A": true, "B": true})
+}
+
+// Proof of concept: where frontmatter tags sit in the note source.
+// Names come from the metadata the existing parser already decoded.
+// A second yaml.v3 parse of the same bytes only supplies positions.
+// The inputs are the ones the existing tests and the tests above already use.
+
+func investigationTagOccurrences(t *testing.T, source string) []tagOccurrence {
+	t.Helper()
+	content := parse(t, source)
+	occurrences, err := frontmatterTagOccurrences([]byte(source), content.Metadata)
+	assert.Nil(t, err)
+	return occurrences
+}
+
+func TestInvestigationTagPositionsSampleNote(t *testing.T) {
+	source := `---
+title: Linux audio
+draft: false
+priority: 42
+tags:
+  - pipewire
+  - "linux"
+  - pipewire
+---
+
+Body
+`
+	occurrences := investigationTagOccurrences(t, source)
+	assert.Equal(t, len(occurrences), 3)
+
+	// A span covers the item as written, quotes included.
+	assert.Equal(t, occurrences[0].Name, "pipewire")
+	assert.Equal(t, source[occurrences[0].Start:occurrences[0].End], "pipewire")
+	assert.Equal(t, occurrences[1].Name, "linux")
+	assert.Equal(t, source[occurrences[1].Start:occurrences[1].End], `"linux"`)
+	assert.Equal(t, occurrences[1].Key, "tags")
+
+	// Duplicate tags have distinct positions.
+	assert.Equal(t, occurrences[2].Name, "pipewire")
+	assert.True(t, occurrences[0].Start < occurrences[2].Start)
+}
+
+func TestInvestigationTagPositions(t *testing.T) {
+	test := func(frontmatter string, names []string, spans []string) {
+		t.Helper()
+		source := "---\n" + frontmatter + "\n---\n\nBody\n"
+		gotNames, gotSpans := []string{}, []string{}
+		for _, o := range investigationTagOccurrences(t, source) {
+			gotNames = append(gotNames, o.Name)
+			gotSpans = append(gotSpans, source[o.Start:o.End])
+		}
+		assert.Equal(t, gotNames, names)
+		assert.Equal(t, gotSpans, spans)
+	}
+
+	// Block and flow lists, as in TestParseTagsFromFrontmatter.
+	test("Tags:\n    - \"#tag1\"\n    - tag 2",
+		[]string{"tag1", "tag 2"}, []string{`"#tag1"`, "tag 2"})
+	test(`Keywords: [keyword1, "#keyword 2"]`,
+		[]string{"keyword1", "keyword 2"}, []string{"keyword1", `"#keyword 2"`})
+	test("tags: [tag1, \"   tag 2  \"]\nkeywords:\n    - keyword1  \n    - keyword 2",
+		[]string{"tag1", "tag 2", "keyword1", "keyword 2"},
+		[]string{"tag1", `"   tag 2  "`, "keyword1", "keyword 2"})
+
+	// Items the existing parser drops get no position.
+	test(`tags: [a, "", "  ", b]`, []string{"a", "b"}, []string{"a", "b"})
+
+	// Only one leading '#' is trimmed from the name.
+	test(`tags: ["#a", "##b"]`, []string{"a", "#b"}, []string{`"#a"`, `"##b"`})
+
+	// Names are what the existing parser reports, not the source text.
+	test("tags: [1, 2.5, true]", []string{"1", "2.5", "true"}, []string{"1", "2.5", "true"})
+	test("tags: [a, ~]", []string{"a", "<nil>"}, []string{"a", "~"})
+	test("tags: [y, n]", []string{"true", "false"}, []string{"y", "n"})
+
+	// Key aliases are read in a fixed order, and key case is ignored.
+	test("keywords: [k2]\nkeyword: [k1]\ntags: [t2]\ntag: [t1]",
+		[]string{"t1", "t2", "k1", "k2"}, []string{"t1", "t2", "k1", "k2"})
+	test("TAGS: [a]", []string{"a"}, []string{"a"})
+}
+
+func TestInvestigationTagPositionsNoFrontmatter(t *testing.T) {
+	test := func(source string) {
+		t.Helper()
+		assert.Equal(t, len(investigationTagOccurrences(t, source)), 0)
+	}
+
+	test("")
+	test("# A title")
+	test("---\n---\n# A title")
+
+	// Only the first line can open a block, as in goldmark-meta.
+	test("\n---\ntags: [a]\n---\nbody")
+}
+
+func TestInvestigationTagPositionsNotLocated(t *testing.T) {
+	// Space-separated string tags are decoded by the existing parser,
+	// but this proof of concept does not locate them.
+	test := func(source string) {
+		t.Helper()
+		assert.Equal(t, len(investigationTagOccurrences(t, source)), 0)
+	}
+
+	test("---\nTags: \"tag1   #tag-2\"\n---\n")
+	test("---\nKeywords: kw1 kw2 kw3\n---\n")
+}
+
+func TestInvestigationTagPositionsMatchTags(t *testing.T) {
+	// The names found here are the tags the existing parser reports.
+	test := func(source string) {
+		t.Helper()
+		names := []string{}
+		for _, o := range investigationTagOccurrences(t, source) {
+			names = append(names, o.Name)
+		}
+		content := parseWithOptions(t, source, ParserOpts{})
+		assert.Equal(t, strutil.RemoveDuplicates(names), content.Tags)
+	}
+
+	test("---\nTags:\n    - \"#tag1\"\n    - tag 2\n---\n\nBody\n")
+	test("---\nKeywords: [keyword1, \"#keyword 2\"]\n---\n\nBody\n")
+	test("---\ntags: [tag1, \"   tag 2  \"]\nkeywords:\n    - keyword1  \n    - keyword 2\n---\n\nBody\n")
+	test("---\nTags: [tag1, \"#tag1\", tag2]\n---\n")
+	test("---\ntitle: Linux audio\ntags:\n  - pipewire\n  - \"linux\"\n  - pipewire\n---\n")
 }
