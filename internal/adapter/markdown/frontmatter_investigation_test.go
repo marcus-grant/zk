@@ -6,6 +6,7 @@
 package markdown
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zk-org/zk/internal/util/test/assert"
@@ -98,4 +99,53 @@ Nested:
 		"InnerKey": "V",
 		"Deeper":   map[string]any{"UPPER": 1},
 	}))
+}
+
+// The tests below pin behaviour found while reading the existing parser.
+// They may turn out to be relevant to the position work, or not.
+// None of it is changed here.
+
+// Two pieces of code decide where the frontmatter is.
+// goldmark-meta reads the values, from the first line only,
+// and a regex in parseFrontmatter sets HasFrontmatter and the range.
+// They disagree on the inputs below.
+func TestInvestigationKnownBugFrontmatterRange(t *testing.T) {
+	// Two horizontal rules and no frontmatter, yet HasFrontmatter is true.
+	content := parse(t, "intro\n\n---\n\nmiddle\n\n---\n\nend")
+	assert.True(t, content.HasFrontmatter)
+
+	// With a leading blank line the regex finds a block,
+	// goldmark-meta reads nothing from it,
+	// and HasFrontmatter is true while Metadata and Tags are empty.
+	content = parse(t, "\n---\ntags: [a]\n---\nbody")
+	assert.True(t, content.HasFrontmatter)
+	assert.Equal(t, content.Metadata, map[string]any{})
+	assert.Equal(t, content.Tags, []string{})
+}
+
+// Frontmatter links are parsed from each value on its own,
+// so their offsets are relative to that value and not to the note.
+func TestInvestigationKnownBugFrontmatterLinkOffsets(t *testing.T) {
+	source := "---\ntitle: T\nkey: \"[[wiki]]\"\n---\n"
+	content := parse(t, source)
+	assert.Equal(t, len(content.Links), 1)
+
+	// The link sits at bytes 19 to 27 of the note.
+	// The offsets index the value "[[wiki]]" instead.
+	assert.Equal(t, source[19:27], "[[wiki]]")
+	assert.Equal(t, content.Links[0].SnippetStart, 0)
+	assert.Equal(t, content.Links[0].SnippetEnd, 8)
+}
+
+// Tags and tags in one note are lowercased into the same key,
+// and which value wins changes between parses.
+func TestInvestigationKnownBugFrontmatterKeyCollision(t *testing.T) {
+	results := map[string]bool{}
+	for range 200 {
+		content := parse(t, "---\nTags: [A]\ntags: [B]\n---\n")
+		results[strings.Join(content.Tags, ",")] = true
+	}
+
+	// Both outcomes occur.
+	assert.Equal(t, results, map[string]bool{"A": true, "B": true})
 }
