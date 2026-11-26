@@ -53,6 +53,7 @@ func frontmatterTagOccurrences(source []byte, values map[string]any) ([]tagOccur
 		return nil, nil
 	}
 	root := doc.Content[0]
+	lines := lineStarts(source[start:end])
 
 	occurrences := []tagOccurrence{}
 	for _, key := range tagKeys {
@@ -73,7 +74,7 @@ func frontmatterTagOccurrences(source []byte, values map[string]any) ([]tagOccur
 			}
 
 			node := seq.Content[i]
-			itemStart := offset(source, start, node.Line, node.Column)
+			itemStart := offset(start, lines, node.Line, node.Column)
 			itemEnd := itemStart + len(node.Value)
 			if node.Style&(yamlv3.DoubleQuotedStyle|yamlv3.SingleQuotedStyle) != 0 {
 				itemEnd += 2
@@ -136,12 +137,24 @@ func frontmatterContent(source []byte) (start, end int, ok bool) {
 	return start, len(source), start > 0
 }
 
-// offset converts a 1-based line and column from yaml.v3 to a byte offset.
-// base is where the parsed content starts in source.
-func offset(source []byte, base, line, column int) int {
-	i := base
-	for ; line > 1; line-- {
-		i += bytes.IndexByte(source[i:], '\n') + 1
+// lineStarts returns the offset of every line start in content.
+func lineStarts(content []byte) []int {
+	starts := []int{0}
+	for i, b := range content {
+		if b == '\n' {
+			starts = append(starts, i+1)
+		}
 	}
-	return i + column - 1
+	return starts
+}
+
+// offset converts a 1-based line and column from yaml.v3 to a byte offset.
+// base is where the parsed content starts in source,
+// and lines holds the line starts relative to base.
+// A line outside lines, from a line break other than \n, falls back to base.
+func offset(base int, lines []int, line, column int) int {
+	if line < 1 || line > len(lines) {
+		return base
+	}
+	return base + lines[line-1] + column - 1
 }
